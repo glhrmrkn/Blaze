@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Fecha uma task de uma execução inline de plano em uma chamada só: roda o
+# comando de teste da task, guarda a saída completa no workspace, imprime a
+# cauda e — somente se o comando deu certo — acrescenta a linha de conclusão
+# ao ledger. Um comando que falha não registra nada: a task não esta
+# completa.
+#
+# Uso: task-done PLAN_FILE TASK_NUMBER BASE -- TEST_COMMAND [ARGS...]
+#   BASE e o SHA que o task-start imprimiu; a linha de conclusão registra BASE..HEAD.
+# Saída: o status de saída do comando de teste.
+set -euo pipefail
+
+if [ $# -lt 5 ] || [ "$4" != "--" ]; then
+  echo "uso: task-done PLAN_FILE TASK_NUMBER BASE -- TEST_COMMAND [ARGS...]" >&2
+  exit 2
+fi
+
+plan=$1
+n=$2
+base=$3
+shift 4
+sdd="$(cd "$(dirname "$0")/../../subagent-driven-development/scripts" && pwd)"
+
+# O repositório ao qual o workspace e o ledger pertencem (veja sdd-repo); BASE e
+# HEAD são lidos la, não no cwd puro.
+repo=$("${BASH:-bash}" "$sdd/sdd-repo" --with-commit)
+git -C "$repo" rev-parse --verify --quiet "${base}^{commit}" >/dev/null || { echo "BASE inválido: $base" >&2; exit 2; }
+
+# Invocar via bash em vez de exec direto: alguns extratores perdem os bits de
+# execução Unix ao descompactar pacotes de plugin do Qoder (#2040, #2642).
+dir=$("${BASH:-bash}" "$sdd/sdd-workspace" "$plan")
+log="$dir/task-${n}-testes.log"
+ledger="$dir/progress.md"
+
+# Renderiza o comando como uma pessoa escreveria, para a linha do ledger.
+cmd=""
+for a in "$@"; do
+  case "$a" in
+    *[[:space:]\"\;\|\&]*) cmd="$cmd '$a'" ;;
+    *) cmd="$cmd $a" ;;
+  esac
+done
+cmd=${cmd# }
+
+rc=0
+"$@" > "$log" 2>&1 || rc=$?
+
+tail -n 5 "$log"
+if [ "$rc" -ne 0 ]; then
+  echo "task-done: o comando de teste saiu com código $rc; Task $n não foi registrada (saída completa: $log)" >&2
+  exit "$rc"
+fi
+
+last=$(grep -v '^[[:space:]]*$' "$log" | tail -n 1 | tr -d '\r' || true)
+if [ -n "$last" ]; then
+  result="exit 0 — $last (log: task-${n}-testes.log)"
+else
+  result="exit 0 (no output), log: task-${n}-testes.log"
+fi
+[ -f "$ledger" ] || printf '# SDD ledger — plan: %s\n' "$plan" > "$ledger"
+line="Task $n: complete (commits $(git -C "$repo" rev-parse --short=7 "$base")..$(git -C "$repo" rev-parse --short=7 HEAD), testes: $cmd → $result)"
+printf '%s\n' "$line" >> "$ledger"
+echo "ledger: $line"
+

@@ -1,0 +1,173 @@
+digraph STYLE_GUIDE {
+    // O guia de estilo do nosso DSL de processos, escrito no próprio DSL
+
+    // Exemplos de tipos de nó com suas formas
+    subgraph cluster_node_types {
+        label="TIPOS DE NÓ E FORMAS";
+
+        // Perguntas são losangos
+        "Isto é uma pergunta?" [shape=diamond];
+
+        // Ações são caixas (padrão)
+        "Execute uma ação" [shape=box];
+
+        // Comandos são texto simples
+        "git commit -m 'msg'" [shape=plaintext];
+
+        // Estados são elipses
+        "Estado atual" [shape=ellipse];
+
+        // Avisos são octógonos
+        "PARE: aviso crítico" [shape=octagon, style=filled, fillcolor=red, fontcolor=white];
+
+        // Entrada/saída são círculos duplos
+        "O processo começa" [shape=doublecircle];
+        "Processo concluído" [shape=doublecircle];
+
+        // Exemplos de cada um
+        "O teste está passando?" [shape=diamond];
+        "Escreva o teste primeiro" [shape=box];
+        "npm teste" [shape=plaintext];
+        "Estou travado" [shape=ellipse];
+        "NUNCA use git add -A" [shape=octagon, style=filled, fillcolor=red, fontcolor=white];
+    }
+
+    // Convenções de naming de arestas
+    subgraph cluster_edge_types {
+        label="LABELS DE ARESTAS";
+
+        "Decisão binária?" [shape=diamond];
+        "Caminho sim" [shape=box];
+        "Caminho não" [shape=box];
+
+        "Decisão binária?" -> "Caminho sim" [label="yes"];
+        "Decisão binária?" -> "Caminho não" [label="no"];
+
+        "Escolha múltipla?" [shape=diamond];
+        "Opção A" [shape=box];
+        "Opção B" [shape=box];
+        "Opção C" [shape=box];
+
+        "Escolha múltipla?" -> "Opção A" [label="condição A"];
+        "Escolha múltipla?" -> "Opção B" [label="condição B"];
+        "Escolha múltipla?" -> "Opção C" [label="otherwise"];
+
+        "Processo A concluído" [shape=doublecircle];
+        "Processo B começa" [shape=doublecircle];
+
+        "Processo A concluído" -> "Processo B começa" [label="triggers", style=dotted];
+    }
+
+    // Padrões de naming
+    subgraph cluster_naming_patterns {
+        label="PADRÕES DE NAMING";
+
+        // Perguntas terminam com ?
+        "Devo fazer X?";
+        "Isso pode ser Y?";
+        "Z é verdade?";
+        "Eu já fiz W?";
+
+        // Ações começam com verbo
+        "Escreva o teste";
+        "Busque padrões";
+        "Faça commit das mudanças";
+        "Peça ajuda";
+
+        // Comandos são literais
+        "grep -r 'pattern' .";
+        "git status";
+        "npm run build";
+
+        // Estados descrevem a situação
+        "O teste está falhando";
+        "Build concluído";
+        "Travado em um erro";
+    }
+
+    // Template de estrutura de processo
+    subgraph cluster_structure {
+        label="TEMPLATE DE ESTRUTURA DE PROCESSO";
+
+        "Gatilho: algo acontece" [shape=ellipse];
+        "Verificação inicial?" [shape=diamond];
+        "Ação principal" [shape=box];
+        "git status" [shape=plaintext];
+        "Outra verificação?" [shape=diamond];
+        "Ação alternativa" [shape=box];
+        "PARE: não faça isto" [shape=octagon, style=filled, fillcolor=red, fontcolor=white];
+        "Processo concluído" [shape=doublecircle];
+
+        "Gatilho: algo acontece" -> "Verificação inicial?";
+        "Verificação inicial?" -> "Ação principal" [label="yes"];
+        "Verificação inicial?" -> "Ação alternativa" [label="no"];
+        "Ação principal" -> "git status";
+        "git status" -> "Outra verificação?";
+        "Outra verificação?" -> "Processo concluído" [label="ok"];
+        "Outra verificação?" -> "PARE: não faça isto" [label="problem"];
+        "Ação alternativa" -> "Processo concluído";
+    }
+
+    // Quando usar cada forma
+    subgraph cluster_shape_rules {
+        label="QUANDO USAR CADA FORMA";
+
+        "Escolhendo uma forma" [shape=ellipse];
+
+        "É uma decisão?" [shape=diamond];
+        "Use losango" [shape=diamond, style=filled, fillcolor=lightblue];
+
+        "É um comando?" [shape=diamond];
+        "Use texto simples" [shape=plaintext, style=filled, fillcolor=lightgray];
+
+        "É um aviso?" [shape=diamond];
+        "Use octógono" [shape=octagon, style=filled, fillcolor=pink];
+
+        "É entrada/saída?" [shape=diamond];
+        "Use círculo duplo" [shape=doublecircle, style=filled, fillcolor=lightgreen];
+
+        "É um estado?" [shape=diamond];
+        "Use elipse" [shape=ellipse, style=filled, fillcolor=lightyellow];
+
+        "Padrão: use caixa" [shape=box, style=filled, fillcolor=lightcyan];
+
+        "Escolhendo uma forma" -> "É uma decisão?";
+        "É uma decisão?" -> "Use losango" [label="yes"];
+        "É uma decisão?" -> "É um comando?" [label="no"];
+        "É um comando?" -> "Use texto simples" [label="yes"];
+        "É um comando?" -> "É um aviso?" [label="no"];
+        "É um aviso?" -> "Use octógono" [label="yes"];
+        "É um aviso?" -> "É entrada/saída?" [label="no"];
+        "É entrada/saída?" -> "Use círculo duplo" [label="yes"];
+        "É entrada/saída?" -> "É um estado?" [label="no"];
+        "É um estado?" -> "Use elipse" [label="yes"];
+        "É um estado?" -> "Padrão: use caixa" [label="no"];
+    }
+
+    // Exemplos bons vs ruins
+    subgraph cluster_examples {
+        label="EXEMPLOS BONS E RUINS";
+
+        // Bom: específico e com a forma correta
+        "O teste falhou" [shape=ellipse];
+        "Leia a mensagem de erro" [shape=box];
+        "Dá para reproduzir?" [shape=diamond];
+        "git diff HEAD~1" [shape=plaintext];
+        "NUNCA ignore erros" [shape=octagon, style=filled, fillcolor=red, fontcolor=white];
+
+        "O teste falhou" -> "Leia a mensagem de erro";
+        "Leia a mensagem de erro" -> "Dá para reproduzir?";
+        "Dá para reproduzir?" -> "git diff HEAD~1" [label="yes"];
+
+        // Ruim: vago e com a forma errada
+        bad_1 [label="Algo errado", shape=box];  // Deveria ser elipse (estado)
+        bad_2 [label="Conserte", shape=box];  // Vago demais
+        bad_3 [label="Verifique", shape=box];  // Deveria ser losango
+        bad_4 [label="Rode o comando", shape=box];  // Deveria ser texto simples com o comando real
+
+        bad_1 -> bad_2;
+        bad_2 -> bad_3;
+        bad_3 -> bad_4;
+    }
+}
+

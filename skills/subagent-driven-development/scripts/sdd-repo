@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Imprime o diretório de topo da working tree git que os scripts do SDD usam:
+# o do diretório atual, exatamente como o próprio git escolhe um. Um caller
+# que quer outra working tree diz isso com o -C DIR dos scripts, que eles
+# aplicam (cd) antes de chamar.
+#
+# A localização do arquivo de plano nunca escolhe o repositório. Um executor
+# que trabalha em um worktree linkado costuma ter um caminho absoluto para o
+# plano no checkout principal (writing-plans deixa o plano sem commit la), e
+# o workspace e os commits dele pertencem ao worktree em que ele está
+# trabalhando. E um caller parado fora de qualquer repositório, como o
+# próprio diretório da skill em um plugin instalado, está no lugar errado:
+# adivinhar um repositório a partir do plano agiria silenciosamente sobre o
+# checkout qualquer para onde o caminho apontar.
+#
+# Fora de qualquer working tree, pare. --with-commit também para em um
+# repositório sem commit ainda, para callers que precisam de HEAD como BASE
+# ou como range de review. A mensagem cobre os dois jeitos de chegar aqui:
+# rodar do diretório errado (onde 'git init' seria a correção errada) e um
+# projeto novo que não tem repositório nem commit ainda.
+#
+# Fonte única de verdade sobre em qual repositório os scripts do SDD e do
+# executing-plans trabalham, para que nenhum dos dois possa discordar.
+#
+# Uso: sdd-repo [--with-commit]
+set -euo pipefail
+
+with_commit=false
+if [ "${1:-}" = "--with-commit" ]; then
+  with_commit=true
+  shift
+fi
+
+if [ $# -ne 0 ]; then
+  echo "uso: sdd-repo [--with-commit]" >&2
+  exit 2
+fi
+
+if root=$(git rev-parse --show-toplevel 2>/dev/null); then
+  if [ "$with_commit" = false ] || git -C "$root" rev-parse --verify --quiet HEAD >/dev/null; then
+    printf '%s\n' "$root"
+    exit 0
+  fi
+  said=$(git -C "$root" rev-parse --verify HEAD 2>&1 >/dev/null) || true
+else
+  said=$(git rev-parse --show-toplevel 2>&1 >/dev/null) || true
+fi
+
+# A primeira linha do próprio git sempre vem depois da mensagem compartilhada:
+# onde o git recusa uma working tree em que o caller esta (ownership
+# duvidoso, git fora do PATH, o cwd dentro de .git), a mensagem sozinha seria
+# errada, e a linha do git aponta a correção real.
+echo "Os scripts do SDD precisam rodar de dentro da working tree git em que você está executando, com pelo menos um commit (diretório atual: $PWD). Se este e um projeto novo, rode 'git init' e faça um primeiro commit, e rode de novo." >&2
+echo "git disse: ${said%%$'\n'*}" >&2
+exit 2
+

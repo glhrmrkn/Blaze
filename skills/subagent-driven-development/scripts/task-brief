@@ -1,0 +1,349 @@
+#!/usr/bin/env bash
+# Extrai o texto completo de uma task de um plano de implementação,
+# precedido do cabeçalho do plano, para um arquivo que o implementador le em
+# uma chamada so, para que o texto da task nunca precise passar pelo
+# contexto do controlador.
+#
+# Uso: task-brief [-C DIR] PLAN_FILE TASK_NUMBER [OUTFILE]
+# OUTFILE padrão: <repo-root>/.blaze/sdd/<plan-basename>/task-<N>-brief.md
+# (por plano e por worktree; rodadas concorrentes do MESMO plano na mesma
+# working tree compartilham o arquivo). -C DIR roda como se tivesse comecado
+# em DIR, como no sdd-workspace.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+if [ "${1:-}" = "-C" ]; then
+  [ -d "${2:-}" ] || { echo "diretório -C inválido: ${2:-}" >&2; exit 2; }
+  cd "$2"
+  shift 2
+fi
+
+if [ $# -lt 2 ] || [ $# -gt 3 ]; then
+  echo "uso: task-brief [-C DIR] PLAN_FILE TASK_NUMBER [OUTFILE]" >&2
+  exit 2
+fi
+
+plan=$1
+n=$2
+
+tmpout=""
+cleanup_tmpout() {
+  if [ -n "$tmpout" ]; then
+    rm -f -- "$tmpout"
+  fi
+}
+trap cleanup_tmpout EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+stage_tmpout() {
+  local target=$1 out_dir=""
+  if [ -d "$target" ]; then
+    echo "task-brief: o caminho de saída e um diretório: $target" >&2
+    exit 2
+  fi
+  if [ -L "$target" ] || { [ -e "$target" ] && [ ! -f "$target" ]; }; then
+    echo "task-brief: o caminho de saída e um symlink ou arquivo especial: $target" >&2
+    exit 2
+  fi
+  out_dir=$(dirname -- "$target")
+  case "$out_dir" in
+    -*) out_dir="./$out_dir" ;;
+  esac
+  if [ ! -d "$out_dir" ]; then
+    echo "task-brief: o diretório de saída não existe: $out_dir" >&2
+    exit 2
+  fi
+  tmpout=$(mktemp "${out_dir%/}/.task-brief.XXXXXX")
+}
+
+commit_tmpout() {
+  local target=$1 mask mode
+  mask=$(umask)
+  mode=$(printf '%04o' "$(( 0666 & ~(8#$mask) ))")
+  chmod "$mode" "$tmpout"
+  mv -f -- "$tmpout" "$target"
+  tmpout=""
+}
+
+if [ ! -f "$plan" ]; then
+  # Invocar via bash em vez de exec direto: alguns extratores perdem os bits
+  # de execução Unix ao descompactar pacotes de plugin do Qoder (#2040).
+  # Se o plano já foi reivindicado e o brief dele existe no workspace
+  # (#2630), sirva o brief em cache mesmo depois de o arquivo de plano ter
+  # sido apagado.
+  if dir=$("${BASH:-bash}" "$here/sdd-workspace" "$plan" 2>/dev/null); then
+    cached="$dir/task-${n}-brief.md"
+    if [ -s "$cached" ]; then
+      echo "task-brief: aviso: $plan não encontrado; servindo o brief em cache" >&2
+      if [ $# -eq 3 ]; then
+        out=$3
+        if [ -d "$out" ]; then
+          echo "task-brief: o caminho de saída e um diretório: $out" >&2
+          exit 2
+        fi
+        if ! [ "$out" -ef "$cached" ]; then
+          stage_tmpout "$out"
+          cp -f -- "$cached" "$tmpout"
+          commit_tmpout "$out"
+        fi
+      else
+        out=$cached
+      fi
+      lines=$(wc -l < "$cached" | tr -d ' ')
+      echo "escrito ${out}: ${lines} linhas"
+      exit 0
+    fi
+    echo "nenhum arquivo de plano: $plan" >&2
+    exit 2
+  fi
+  ws_rc=0
+  "${BASH:-bash}" "$here/sdd-workspace" "$plan" >/dev/null || ws_rc=$?
+  if [ "$ws_rc" -ne 0 ]; then
+    exit "$ws_rc"
+  fi
+  echo "nenhum arquivo de plano: $plan" >&2
+  exit 2
+fi
+
+if [ $# -eq 3 ]; then
+  out=$3
+else
+  # Invocar via bash em vez de exec direto: alguns extratores perdem os bits
+  # de execução Unix ao descompactar pacotes de plugin do Qoder (#2040).
+  dir=$("${BASH:-bash}" "$here/sdd-workspace" "$plan")
+  out="$dir/task-${n}-brief.md"
+fi
+
+# Um título de task e `Task` seguido de um ID: letras e dígitos, opcionalmente
+# separados por ponto, contendo pelo menos um dígito (3, 6b, A1, 2.1). O
+# dígito evita que títulos como "## Task Overview" ou "#### Task notes"
+# virem fronteiras de task. O ID e comparado com o TASK_NUMBER como string
+# inteira, então Task 6 nunca casa com Task 6b, Task 1 nunca casa com Task
+# 1.1, e o TASK_NUMBER nunca chega ao awk como regex (#2459). Um título de
+# Task mais profundo cujo ID estende o pedido com letra ou ponto e uma
+# sub-task e fica no brief (### Task 7 mantém #### Task 7a), como sempre.
+# Profundidade sozinha não basta: planos derivam de "## Task 1" para "### Task 2".
+#
+# A palavra continua sendo o literal inglês "Task", seja qual for a lingua do
+# resto do plano. Um plano sem nenhum título Task costuma ter traduzido o
+# termo ("## Tarefa 1"), então liste os títulos com forma de task antes do
+# erro de não encontrado, em vez de sugerir que o plano não tem a task 1
+# (#2496).
+#
+# Uma cerca de código que nunca fecha esconde todo título Task depois dela
+# (#2436). Quando ela esconde um título enquanto a task pedida esta sendo
+# capturada, o fim dessa task não pode ser achado e o brief rodaria por todas
+# as tasks posteriores: recuse (exit 4) em vez de entregar a um implementador
+# várias tasks como requisitos. Quando ela esconde o próprio título pedido,
+# diga isso antes do erro de não encontrado. Uma cerca solta que não esconde
+# nenhum título Task (planos reais terminam com uma linha ``` sozinha) deixa
+# o brief completo, então resuma com um aviso.
+#
+# Varredura em duas passadas (#2406, #2493): a Passagem 1 acha o último
+# título Task válido fora de cerca; a Passagem 2 prefixa o cabeçalho do plano
+# — tudo acima do primeiro título Task ou de agrupamento phase/chunk, sem as
+# linhas de `---` do fim, sob um rótulo e sem o blockquote `> **For agentic
+# workers:**` que e so do controlador — e limita somente a task final em
+# títulos não cercados e não-Task de profundidade igual ou menor.
+# O caminho do plano passa por ENVIRON, e não por -v, que embaralharia as
+# barras invertidas de um caminho do Windows.
+stage_tmpout "$out"
+
+rc=0
+TASK_BRIEF_PLAN="$plan" awk -v n="$n" '
+  function stderr(msg) {
+    print msg | "cat >&2"
+  }
+
+  function fence_step(line, f, line_no,    lead, rest, flen, info) {
+    match(line, /^ */)
+    lead = RLENGTH
+    if (!f["in"]) {
+      if (lead <= 3) {
+        rest = substr(line, lead + 1)
+        if (match(rest, /^```+/)) {
+          flen = RLENGTH
+          info = substr(rest, flen + 1)
+          if (index(info, "`") == 0) {
+            f["in"] = 1
+            f["ch"] = "`"
+            f["len"] = flen
+            f["line"] = line_no
+            f["hidden"] = 0
+          }
+        } else if (match(rest, /^~~~+/)) {
+          flen = RLENGTH
+          f["in"] = 1
+          f["ch"] = "~"
+          f["len"] = flen
+          f["line"] = line_no
+          f["hidden"] = 0
+        }
+      }
+    } else if (lead <= 3) {
+      rest = substr(line, lead + 1)
+      if (f["ch"] == "`" && rest ~ /^```+[ \t]*$/) {
+        match(rest, /^```+/)
+        if (RLENGTH >= f["len"]) f["in"] = 0
+      } else if (f["ch"] == "~" && rest ~ /^~~~+[ \t]*$/) {
+        match(rest, /^~~~+/)
+        if (RLENGTH >= f["len"]) f["in"] = 0
+      }
+    }
+    if (f["in"] && line ~ /^#+[ \t]+Task[ \t]/) {
+      f["hidden"] = 1
+    }
+  }
+
+  function task_heading_id(line,    id) {
+    if (line !~ /^#+[ \t]+Task[ \t]/) return ""
+    id = line
+    sub(/^#+[ \t]+Task[ \t]+/, "", id)
+    if (match(id, /^[A-Za-z0-9]+(\.[A-Za-z0-9]+)*/) && substr(id, 1, RLENGTH) ~ /[0-9]/) {
+      return substr(id, 1, RLENGTH)
+    }
+    return ""
+  }
+
+  function emit_preamble(    s, e, i) {
+    s = 1
+    while (s <= pre_len && pre[s] ~ /^[ \t]*$/) s++
+    e = pre_len
+    while (e >= s && (pre[e] ~ /^[ \t]*$/ || pre[e] ~ /^---[ \t]*$/)) e--
+    if (s <= e) {
+      print "> **Do cabeçalho do plano.** As Global Constraints vinculam esta task. O"
+      print "> resto e contexto do plano inteiro, não trabalho desta task: seus"
+      print "> requisitos são a seção Task " n " depois da linha de tracos."
+      print ""
+      for (i = s; i <= e; i++) print pre[i]
+      print ""
+      print "---"
+      print ""
+    }
+  }
+
+  BEGIN {
+    f1["in"] = 0
+    f2["in"] = 0
+    f2["hidden"] = 0
+    f2["line"] = 0
+  }
+
+  # Passagem 1: registra o número da linha do último título Task válido fora de cerca.
+  NR == FNR {
+    sub(/\r$/, "")
+    fence_step($0, f1, FNR)
+    if (!f1["in"] && task_heading_id($0) != "") {
+      last_task_line = FNR
+    }
+    next
+  }
+
+  # Passagem 2: bufferiza o preâmbulo, extrai a task pedida, limita a task final.
+  {
+    sub(/\r$/, "")
+    fence_step($0, f2, FNR)
+
+    if (!f2["in"]) {
+      tid = task_heading_id($0)
+      if (tid != "") {
+        seen_task = 1
+        tasks++
+        match($0, /^#+/)
+        hlevel = RLENGTH
+        subtask = intask && hlevel > level && substr(tid, 1, length(n)) == n \
+          && substr(tid, length(n) + 1, 1) ~ /[A-Za-z.]/
+        if (!subtask) {
+          intask = (tid == n)
+          level = hlevel
+          if (intask) {
+            task_start_line = FNR
+            if (!preamble_emitted) {
+              emit_preamble()
+              preamble_emitted = 1
+            }
+          }
+        }
+      } else {
+        if ($0 ~ /^#+[ \t]+[^ \t]+[ \t]+[A-Za-z0-9.]*[0-9]/ && shaped < 5) {
+          shaped_heading[++shaped] = $0
+        }
+        if (intask && (task_start_line == last_task_line || FNR > last_task_line) && $0 ~ /^#+[ \t]+[^ \t]/) {
+          match($0, /^#+/)
+          if (RLENGTH <= level) {
+            stderr("task-brief: Task " n " e a última task do plano; o brief dela termina antes do título de nível de plano \"" $0 "\", e o plano desse título em diante não está em nenhum brief")
+            intask = 0
+            stopped_at_footer = 1
+          }
+        }
+      }
+    }
+
+    if (!seen_task) {
+      if (!f2["in"] && $0 ~ /^#+[ \t]+(Chunk|Phase|Wave|Stage|Part|Milestone|Batch|Group)([ \t]+[0-9IVXivxA-Za-z]+|[ \t]*(:|—|–|-))/) {
+        in_phase_intro = 1
+      }
+      if (!in_phase_intro) {
+        if (!f2["in"] && $0 ~ /^>[ \t]*\*\*For agentic workers:\*\*/) {
+          in_worker_quote = 1
+          skipped_worker_quote = 1
+          next
+        }
+        if (in_worker_quote) {
+          if (!f2["in"] && $0 ~ /^>/) {
+            next
+          }
+          in_worker_quote = 0
+          if ($0 ~ /^[ \t]*$/ && skipped_worker_quote && (pre_len == 0 || pre[pre_len] ~ /^[ \t]*$/)) {
+            skipped_worker_quote = 0
+            next
+          }
+        }
+        skipped_worker_quote = 0
+        pre[++pre_len] = $0
+      }
+      next
+    }
+
+    if (intask) {
+      print
+      found = 1
+    }
+  }
+
+  END {
+    where = "o bloco de código aberto na linha " f2["line"] " de " ENVIRON["TASK_BRIEF_PLAN"] " nunca fecha"
+    if (f2["in"] && f2["hidden"] && (intask || stopped_at_footer || !found)) {
+      stderr("task-brief: " where ", então nenhum título de Task depois dele pode ser visto; feche esse bloco no plano e rode de novo")
+      if (intask || stopped_at_footer) {
+        close("cat >&2")
+        exit 4
+      }
+    } else if (f2["in"] && intask) {
+      stderr("task-brief: aviso: " where "; ele não esconde nenhum título de Task, então este brief está completo")
+    }
+    # Uma cerca aberta que escondeu títulos Task já explica por que nenhum
+    # foi visto; a dica em inglês contradiria isso.
+    if (!tasks && shaped && !(f2["in"] && f2["hidden"])) {
+      stderr("task-brief: nenhum título de task encontrado. Os títulos de task precisam usar a palavra literal \"Task\" (\"### Task 1: ...\"), mesmo que o resto do plano esteja em outro idioma. Títulos com forma de task:")
+      for (i = 1; i <= shaped; i++) stderr("  " shaped_heading[i])
+    }
+  }
+' "$plan" "$plan" > "$tmpout" || rc=$?
+
+if [ "$rc" -ne 0 ]; then
+  rm -f -- "$tmpout"
+  tmpout=""
+  exit "$rc"
+fi
+
+if [ ! -s "$tmpout" ]; then
+  echo "task ${n} não encontrada em ${plan} (nenhum título correspondente a 'Task ${n}')" >&2
+  exit 3
+fi
+
+commit_tmpout "$out"
+
+echo "escrito ${out}: $(wc -l < "$out" | tr -d ' ') linhas"
+

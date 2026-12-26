@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Inicia uma task de uma execução inline de plano em uma chamada só: extrai o
+# brief da task (via task-brief de subagent-driven-development, para que as
+# duas skills compartilhem um workspace) e registra o BASE, o commit de que o
+# range de review da task e cortado. Uma chamada de ferramenta em vez de
+# duas, porque toda chamada em uma sessão inline é um turno que relê o
+# contexto inteiro.
+#
+# Uso: task-start PLAN_FILE TASK_NUMBER
+# Imprime:
+#   brief: <caminho do arquivo de brief da task>
+#   base:  <SHA completo de HEAD>
+set -euo pipefail
+
+if [ $# -ne 2 ]; then
+  echo "uso: task-start PLAN_FILE TASK_NUMBER" >&2
+  exit 2
+fi
+
+plan=$1
+n=$2
+sdd="$(cd "$(dirname "$0")/../../subagent-driven-development/scripts" && pwd)"
+
+# O BASE vem do mesmo repositório em que o brief e escrito (o sdd-repo também
+# recusa um repo sem commit ainda), não do cwd puro.
+# Invocar via bash em vez de exec direto: alguns extratores perdem os bits de
+# execução Unix ao descompactar pacotes de plugin do Qoder (#2040, #2642).
+repo=$("${BASH:-bash}" "$sdd/sdd-repo" --with-commit)
+out=$("${BASH:-bash}" "$sdd/task-brief" "$plan" "$n")
+brief=$(printf '%s\n' "$out" | sed -n 's/^escrito \(.*\): [0-9][0-9]* linhas$/\1/p')
+[ -n "$brief" ] || { echo "task-brief não informou um caminho: $out" >&2; exit 1; }
+base=$(git -C "$repo" rev-parse --verify HEAD)
+
+echo "brief: $brief"
+echo "base: $base"
+

@@ -1,0 +1,21 @@
+{
+  "name": "blaze",
+  "version": "1.0.0",
+  "displayName": "Blaze",
+  "description": "Metodologia de desenvolvimento agentic (brainstorm, plano, TDD, revisão, worktree, agentes paralelos) com doutrina de execução verificável, roteamento por domínio e memória persistente por projeto.",
+  "author": {
+    "name": "Blaze"
+  },
+  "license": "MIT",
+  "keywords": [
+    "tdd",
+    "workflow",
+    "planejamento",
+    "code-review",
+    "memória",
+    "doutrina",
+    "worktree",
+    "agentes"
+  ]
+}
+

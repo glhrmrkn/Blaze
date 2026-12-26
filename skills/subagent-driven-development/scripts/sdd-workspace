@@ -1,0 +1,246 @@
+#!/usr/bin/env bash
+# Resolve e garante o diretório de working tree que o SDD usa para os
+# artefatos de curta duração de um plano: briefs de task, relatórios de
+# implementador, pacotes de revisão e o ledger de progresso. Imprime o
+# caminho absoluto do diretório do plano.
+#
+# Um diretório por plano (.blaze/sdd/<plan-basename>/) para que um
+# plano seguinte na mesma working tree nunca leia nem sobrescreva os
+# artefatos de outro plano. Um ledger obsoleto lido como progresso atual faz
+# controladores pularem sequências inteiras de tasks — o escopo por plano
+# remove essa falha estruturalmente.
+#
+# Slugs de basename colidem quando dois planos compartilham um nome de
+# arquivo (docs/alpha/plan.md vs docs/beta/plan.md), então cada workspace
+# registra o caminho do plano dono em um marcador plan-path (relativo ao
+# repo quando o plano está dentro dele, absoluto quando está fora). Um
+# workspace pertencente a outro plano e pulado e o slug e desambiguado com o
+# nome do diretório pai do plano, depois com um contador até 100. Cada
+# candidato e reivindicado sem lock, preparando um arquivo .plan-path.<pid>
+# populado e linkando-o atomicamente em plan-path (com fallback para
+# criação noclobber em filesystems sem hardlinks). Um workspace sem marcador
+# e anterior ao esquema de marcadores e adotado pelo plano atual, para que
+# workspaces em andamento continuem resolvendo — o que significa que a
+# primeira colisão em um workspace legado adota em vez de detectar; aceitável,
+# workspaces sem marcador envelhecem conforme os planos terminam. Um arquivo
+# de plano que não existe mais resolve para o workspace cujo marcador já o
+# nomeia (#2630), para que as tasks depois da que o apagou ainda completem e
+# sejam revisadas.
+#
+# O workspace vive na working tree (não sob .git/) porque o host (Qoder
+# Desktop) trata .git/ como caminho protegido e nega escrita de agente ali —
+# o que bloquearia um subagent implementador de escrever o arquivo de
+# relatório. Um .gitignore que se auto-ignora em .blaze/sdd/ mantém o
+# workspace de cada plano fora do `git status` e de commits acidentais sem
+# modificar nenhum arquivo rastreado.
+#
+# Fonte única de verdade sobre a localização do workspace, para que task-brief
+# e review-package não possam divergir para diretórios diferentes.
+#
+# O repositório e o do diretório atual (veja sdd-repo). -C DIR roda como se
+# tivesse comecado em DIR, do jeito que git -C faz: um caller trabalhando em
+# outro checkout ou worktree não precisa do prefixo `cd DIR ;`, uma
+# composição que alguns harnesses não conseguem liberar porque DIR muda a
+# cada rodada (#1799).
+#
+# Uso: sdd-workspace [-C DIR] PLAN_FILE
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+if [ "${1:-}" = "-C" ]; then
+  [ -d "${2:-}" ] || { echo "diretório -C inválido: ${2:-}" >&2; exit 2; }
+  cd "$2"
+  shift 2
+fi
+
+if [ $# -ne 1 ]; then
+  echo "uso: sdd-workspace [-C DIR] PLAN_FILE" >&2
+  exit 2
+fi
+
+plan=$1
+[ ! -e "$plan" ] || [ -f "$plan" ] || { echo "nenhum arquivo de plano: $plan" >&2; exit 2; }
+
+slug=$(basename "$plan" .md)
+[ -n "$slug" ] && [ "$slug" != "." ] && [ "$slug" != ".." ] \
+  || { echo "não e possível derivar um nome de workspace de: $plan" >&2; exit 2; }
+
+# Caminho fisico, escrito do jeito que pwd -P escreve o caminho do plano
+# abaixo: no Git Bash, rev-parse imprime o caminho com letra de drive e
+# barras para frente, enquanto pwd imprime o mesmo caminho no estilo com
+# prefixo de volume, e a checagem do marcador relativo ao repo precisa dos
+# dois na mesma forma. Em dois passos, para que um sdd-repo que falha pare o
+# script em vez de entregar um caminho vazio ao cd.
+# Invocar via bash em vez de exec direto: alguns extratores perdem os bits de
+# execução Unix ao descompactar pacotes de plugin do Qoder (#2040).
+toplevel=$("${BASH:-bash}" "$here/sdd-repo")
+root=$(CDPATH='' cd -- "$toplevel" && pwd -P)
+base="$root/.blaze/sdd"
+
+# Normaliza o caminho do plano (diretório fisico, para que grafias
+# relativas/absolutas/../ do mesmo plano comparem iguais) e expressa como o
+# valor do marcador: relativo ao repo quando o plano vive sob a raiz do
+# repo, absoluto quando não. Colapsa segmentos lexicais . e .., e sobe até o
+# ancestral existente mais profundo para que planos deletados sob
+# subdiretorios removidos ainda resolvam o workspace que reivindicaram.
+case "$plan" in
+  /*|[A-Za-z]:/*) raw_abs=$plan ;;
+  *) raw_abs="$(pwd -P)/$plan" ;;
+esac
+
+IFS=/ read -r -a raw_parts <<< "$raw_abs"
+parts=()
+for seg in "${raw_parts[@]}"; do
+  case "$seg" in
+    ""|.) continue ;;
+    ..) [ ${#parts[@]} -gt 0 ] && unset "parts[$((${#parts[@]} - 1))]" || true ;;
+    *) parts+=("$seg") ;;
+  esac
+done
+
+lex_abs=""
+for seg in "${parts[@]+"${parts[@]}"}"; do
+  case "$lex_abs" in
+    ""|[A-Za-z]:) lex_abs="${lex_abs}${lex_abs:+/}$seg" ;;
+    *) lex_abs="$lex_abs/$seg" ;;
+  esac
+done
+[ -n "$lex_abs" ] || lex_abs="/"
+case "$raw_abs" in
+  [A-Za-z]:/*) ;;
+  *) [ "${lex_abs#/}" != "$lex_abs" ] || lex_abs="/$lex_abs" ;;
+esac
+
+plan_base=${lex_abs##*/}
+probe=${lex_abs%/*}
+[ -n "$probe" ] || probe="/"
+tail=""
+while [ ! -d "$probe" ]; do
+  seg=${probe##*/}
+  tail="${seg}${tail:+/$tail}"
+  parent_probe=${probe%/*}
+  [ -n "$parent_probe" ] || parent_probe="/"
+  [ "$parent_probe" = "$probe" ] && break
+  probe=$parent_probe
+done
+[ -d "$probe" ] || { echo "nenhum arquivo de plano: $plan" >&2; exit 2; }
+
+probe_phys=$(CDPATH='' cd -- "$probe" && pwd -P)
+[ "$probe_phys" = "/" ] && probe_phys=""
+plan_dir="${probe_phys}${tail:+/$tail}"
+[ -n "$plan_dir" ] || plan_dir="/"
+plan_abs="$plan_dir/$plan_base"
+case "$plan_abs" in
+  "$root"/*) plan_id=${plan_abs#"$root"/} ;;
+  *)         plan_id=$plan_abs ;;
+esac
+
+parent=$(basename "$plan_dir")
+
+# No Windows (Git Bash, MSYS2, Cygwin) imprime o caminho com letra de drive
+# e barras para frente em vez do estilo com prefixo de volume (/c/...) ou
+# unix (/tmp/...): o caller pode ser PowerShell ou outra tool nativa, que não
+# resolve caminhos MSYS, e o bash também aceita essa forma.
+# Apenas o caminho impresso muda; os marcadores plan-path acima mantém a
+# grafia de pwd -P, então os workspaces existentes continuam casando com seus
+# planos.
+print_dir() {
+  CDPATH='' cd -- "$1"
+  if command -v cygpath >/dev/null 2>&1; then cygpath -m "$PWD"; else pwd; fi
+}
+
+find_claimed() {
+  local cand="$base/$slug"
+  if [ -f "$cand/plan-path" ] && [ "$(cat "$cand/plan-path")" = "$plan_id" ]; then
+    printf '%s\n' "$cand"; return 0
+  fi
+  cand="$base/$slug-$parent"
+  if [ -f "$cand/plan-path" ] && [ "$(cat "$cand/plan-path")" = "$plan_id" ]; then
+    printf '%s\n' "$cand"; return 0
+  fi
+  local n=2
+  while [ "$n" -le 100 ]; do
+    cand="$base/$slug-$parent-$n"
+    if [ -f "$cand/plan-path" ] && [ "$(cat "$cand/plan-path")" = "$plan_id" ]; then
+      printf '%s\n' "$cand"; return 0
+    fi
+    n=$((n + 1))
+  done
+  return 1
+}
+
+if [ ! -f "$plan_abs" ]; then
+  if [ -d "$base" ] && dir=$(find_claimed); then
+    print_dir "$dir"
+    exit 0
+  fi
+  echo "nenhum arquivo de plano: $plan" >&2
+  exit 2
+fi
+
+mkdir -p "$base" 2>/dev/null && [ -d "$base" ] && [ -w "$base" ] \
+  || { echo "sdd-workspace: $base não e um diretório gravável" >&2; exit 2; }
+
+# Apenas criação: um repo pode commitar o próprio .gitignore aqui (ex.: para
+# versionar ledgers progress.md); sobrescreve-lo reverteria isso a cada
+# rodada.
+[ -e "$base/.gitignore" ] || (set -C; printf '*\n' > "$base/.gitignore") 2>/dev/null || true
+
+tmp_marker=""
+cleanup_marker() {
+  if [ -n "$tmp_marker" ]; then
+    rm -f -- "$tmp_marker"
+  fi
+}
+trap cleanup_marker EXIT
+
+# Verdadeiro quando o workspace em $1 e (ou passa a ser) deste plano: um
+# marcador existente precisa nomear este plano; um marcador ausente significa
+# um workspace novo ou um legado pre-marcador, e nos dois casos o plano
+# reivindica o workspace atomicamente preparando um arquivo marcador e
+# linkando-o no lugar.
+claim_candidate() {
+  local cand=$1
+  if [ -e "$cand" ] && [ ! -d "$cand" ]; then
+    return 1
+  fi
+  mkdir -p "$cand" 2>/dev/null || return 1
+  if [ -f "$cand/plan-path" ]; then
+    [ "$(cat "$cand/plan-path")" = "$plan_id" ] && { dir=$cand; return 0; }
+    return 1
+  fi
+  tmp_marker="$cand/.plan-path.$$"
+  { printf '%s\n' "$plan_id" > "$tmp_marker"; } 2>/dev/null || { rm -f -- "$tmp_marker"; tmp_marker=""; return 1; }
+  if ln "$tmp_marker" "$cand/plan-path" 2>/dev/null; then
+    rm -f -- "$tmp_marker"
+    tmp_marker=""
+    dir=$cand
+    return 0
+  fi
+  rm -f -- "$tmp_marker"
+  tmp_marker=""
+  if [ -f "$cand/plan-path" ]; then
+    [ "$(cat "$cand/plan-path")" = "$plan_id" ] && { dir=$cand; return 0; }
+    return 1
+  fi
+  # Fallback só se o filesystem proibir hardlinks (ex.: FAT32) e o plan-path ainda não existir:
+  if (set -C; printf '%s\n' "$plan_id" > "$cand/plan-path") 2>/dev/null; then
+    dir=$cand
+    return 0
+  fi
+  [ -f "$cand/plan-path" ] && [ "$(cat "$cand/plan-path")" = "$plan_id" ] && { dir=$cand; return 0; }
+  return 1
+}
+
+dir=""
+if ! claim_candidate "$base/$slug" && ! claim_candidate "$base/$slug-$parent"; then
+  n=2
+  while [ "$n" -le 100 ]; do
+    claim_candidate "$base/$slug-$parent-$n" && break
+    n=$((n + 1))
+  done
+fi
+
+[ -n "$dir" ] || { echo "sdd-workspace: excedeu 100 candidatos de workspace para $slug" >&2; exit 2; }
+print_dir "$dir"
+
